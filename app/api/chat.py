@@ -1,7 +1,8 @@
 
 from datetime import date, time
-from email_validator import validate_email, EmailNotValidError
+import re
 
+from email_validator import validate_email, EmailNotValidError
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -9,8 +10,10 @@ from sqlalchemy.orm import Session
 from app.database.db import get_db
 from app.database.models import Booking
 from app.services.retrieval import retrieve_relevant_chunks
-from app.services.llm_service import generate_answer
-
+from app.services.llm_service import (
+    generate_answer,
+    extract_booking_details
+)
 from app.services.redis_memory import (
     save_booking_state,
     get_booking_state,
@@ -36,117 +39,35 @@ def booking_reply(question: str, session_id: str, db: Session):
 
     state = get_booking_state(session_id)
 
-    # Start a new booking
+    # Start a new booking conversation
     if state is None:
         booking_words = [
-            "book", "booking", "interview",
-            "schedule", "appointment"
+            "book",
+            "booking",
+            "interview",
+            "schedule",
+            "appointment"
         ]
 
         if not any(word in lower_message for word in booking_words):
             return None
 
-        save_booking_state(session_id, {"step": "name"})
-
-        return {
-            "answer": "Sure! I can help you schedule an interview. What is your full name?",
-            "booking_status": "collecting_details"
-        }
-
-    step = state["step"]
-
-    # Collect name
-    if step == "name":
-        if len(message) < 2:
-            return {
-                "answer": "Please enter your full name.",
-                "booking_status": "collecting_details"
-            }
-
-        state["name"] = message
-        state["step"] = "email"
+        state = {"step": "collecting"}
         save_booking_state(session_id, state)
 
-        return {
-            "answer": "Thank you! What is your email address?",
-            "booking_status": "collecting_details"
-        }
+    # Handle confirmation or cancellation
+    if state.get("step") == "confirmation":
 
-    # Collect email
-    if step == "email":
-        try:
-            email = validate_email(
-                message,
-                check_deliverability=False
-            ).normalized
-        except EmailNotValidError:
-            return {
-                "answer": "That email address doesn't look valid. Please enter a valid email address.",
-                "booking_status": "collecting_details"
-            }
-
-        state["email"] = email
-        state["step"] = "date"
-        save_booking_state(session_id, state)
-
-        return {
-            "answer": "What date would you prefer? Please use YYYY-MM-DD format, for example 2026-12-20.",
-            "booking_status": "collecting_details"
-        }
-
-    # Collect date
-    if step == "date":
-        try:
-            interview_date = date.fromisoformat(message)
-        except ValueError:
-            return {
-                "answer": "Please enter the date in YYYY-MM-DD format.",
-                "booking_status": "collecting_details"
-            }
-
-        state["interview_date"] = interview_date.isoformat()
-        state["step"] = "time"
-        save_booking_state(session_id, state)
-
-        return {
-            "answer": "What time would you prefer? Please use HH:MM format, for example 11:00.",
-            "booking_status": "collecting_details"
-        }
-
-    # Collect time
-    if step == "time":
-        try:
-            interview_time = time.fromisoformat(message)
-        except ValueError:
-            return {
-                "answer": "Please enter the time in HH:MM format, for example 11:00.",
-                "booking_status": "collecting_details"
-            }
-
-        state["interview_time"] = interview_time.isoformat()
-        state["step"] = "confirmation"
-        save_booking_state(session_id, state)
-
-        return {
-            "answer": (
-                f"Please confirm your interview booking:\n"
-                f"Name: {state['name']}\n"
-                f"Email: {state['email']}\n"
-                f"Date: {state['interview_date']}\n"
-                f"Time: {state['interview_time']}\n\n"
-                f"Reply YES to confirm or NO to cancel."
-            ),
-            "booking_status": "awaiting_confirmation"
-        }
-
-    # Confirm or cancel
-    if step == "confirmation":
         if lower_message in ["yes", "yes please", "confirm", "confirmed"]:
             booking = Booking(
                 name=state["name"],
                 email=state["email"],
-                interview_date=date.fromisoformat(state["interview_date"]),
-                interview_time=time.fromisoformat(state["interview_time"])
+                interview_date=date.fromisoformat(
+                    state["interview_date"]
+                ),
+                interview_time=time.fromisoformat(
+                    state["interview_time"]
+                )
             )
 
             db.add(booking)
@@ -154,7 +75,10 @@ def booking_reply(question: str, session_id: str, db: Session):
             db.refresh(booking)
 
             result = {
-                "answer": f"Your interview has been booked successfully! Your booking ID is {booking.id}.",
+                "answer": (
+                    f"Your interview has been booked successfully! "
+                    f"Your booking ID is {booking.id}."
+                ),
                 "booking_status": "confirmed",
                 "booking_id": booking.id
             }
@@ -166,16 +90,200 @@ def booking_reply(question: str, session_id: str, db: Session):
             clear_booking_state(session_id)
 
             return {
-                "answer": "Your interview booking has been cancelled. You can start again whenever you like.",
+                "answer": "Your interview booking has been cancelled.",
                 "booking_status": "cancelled"
             }
 
+        # User may want to correct booking details
+        state["step"] = "collecting"
+
+    # Prepare existing booking information
+    current_details = {
+        "name": state.get("name"),
+        "email": state.get("email"),
+        "interview_date": state.get("interview_date"),
+        "interview_time": state.get("interview_time")
+    }
+
+    # Use Gemini to extract booking information
+    try:
+        extracted = extract_booking_details(
+            message,
+            current_details
+        )
+    except Exception:
+        extracted = {}
+
+    updated = False
+
+    if isinstance(extracted, dict):
+
+        # Extract name
+        name = extracted.get("name")
+
+        if isinstance(name, str) and name.strip():
+            state["name"] = name.strip()
+            updated = True
+
+        # Extract and validate email
+        email = extracted.get("email")
+
+        if isinstance(email, str) and email.strip():
+            try:
+                state["email"] = validate_email(
+                    email,
+                    check_deliverability=False
+                ).normalized
+                updated = True
+            except EmailNotValidError:
+                return {
+                    "answer": "Please provide a valid email address.",
+                    "booking_status": "collecting_details"
+                }
+
+        # Extract and validate date
+        interview_date = extracted.get("interview_date")
+
+        if isinstance(interview_date, str) and interview_date.strip():
+            try:
+                state["interview_date"] = date.fromisoformat(
+                    interview_date.strip()
+                ).isoformat()
+                updated = True
+            except ValueError:
+                return {
+                    "answer": "Please enter the date in YYYY-MM-DD format.",
+                    "booking_status": "collecting_details"
+                }
+
+        # Extract and validate time
+        interview_time = extracted.get("interview_time")
+
+        if isinstance(interview_time, str) and interview_time.strip():
+            try:
+                state["interview_time"] = time.fromisoformat(
+                    interview_time.strip()
+                ).isoformat()
+                updated = True
+            except ValueError:
+                return {
+                    "answer": "Please enter the time in HH:MM format.",
+                    "booking_status": "collecting_details"
+                }
+
+
+    # Correctly extract an explicitly stated name
+            name_match = re.search(
+                r"\bmy name is\s+([A-Za-z][A-Za-z .'-]*?)(?=,\s*(?:my email|i prefer)|$)",
+                message,
+                re.IGNORECASE
+            )
+
+            if name_match:
+                state["name"] = name_match.group(1).strip()
+                updated = True
+
+
+    # Fallback to guided collection if Gemini extracts nothing
+    if not updated:
+
+        step = state.get("step", "name")
+
+        if step == "name":
+            if len(message) < 2:
+                return {
+                    "answer": "Please enter your full name.",
+                    "booking_status": "collecting_details"
+                }
+
+            state["name"] = message
+
+        elif step == "email":
+            try:
+                state["email"] = validate_email(
+                    message,
+                    check_deliverability=False
+                ).normalized
+            except EmailNotValidError:
+                return {
+                    "answer": "That email address doesn't look valid. Please enter a valid email address.",
+                    "booking_status": "collecting_details"
+                }
+
+        elif step == "date":
+            try:
+                state["interview_date"] = date.fromisoformat(
+                    message
+                ).isoformat()
+            except ValueError:
+                return {
+                    "answer": "Please enter the date in YYYY-MM-DD format.",
+                    "booking_status": "collecting_details"
+                }
+
+        elif step == "time":
+            try:
+                state["interview_time"] = time.fromisoformat(
+                    message
+                ).isoformat()
+            except ValueError:
+                return {
+                    "answer": "Please enter the time in HH:MM format.",
+                    "booking_status": "collecting_details"
+                }
+
+    # Ask for missing booking information
+    if not state.get("name"):
+        state["step"] = "name"
+        save_booking_state(session_id, state)
+
         return {
-            "answer": "Please reply YES to confirm or NO to cancel your booking.",
-            "booking_status": "awaiting_confirmation"
+            "answer": "What is your full name?",
+            "booking_status": "collecting_details"
         }
 
-    return None
+    if not state.get("email"):
+        state["step"] = "email"
+        save_booking_state(session_id, state)
+
+        return {
+            "answer": "What is your email address?",
+            "booking_status": "collecting_details"
+        }
+
+    if not state.get("interview_date"):
+        state["step"] = "date"
+        save_booking_state(session_id, state)
+
+        return {
+            "answer": "What date would you prefer? Please use YYYY-MM-DD format.",
+            "booking_status": "collecting_details"
+        }
+
+    if not state.get("interview_time"):
+        state["step"] = "time"
+        save_booking_state(session_id, state)
+
+        return {
+            "answer": "What time would you prefer? Please use HH:MM format.",
+            "booking_status": "collecting_details"
+        }
+
+    # All details collected: ask for confirmation
+    state["step"] = "confirmation"
+    save_booking_state(session_id, state)
+
+    return {
+        "answer": (
+            "Please confirm your interview booking:\n"
+            f"Name: {state['name']}\n"
+            f"Email: {state['email']}\n"
+            f"Date: {state['interview_date']}\n"
+            f"Time: {state['interview_time']}\n\n"
+            "Reply YES to confirm or NO to cancel."
+        ),
+        "booking_status": "awaiting_confirmation"
+    }
 
 
 @router.post("/ask")
@@ -187,7 +295,7 @@ def chat(
         # Retrieve previous conversation from Redis
         previous_history = get_chat_history(request.session_id)
 
-        # Check interview booking conversation
+        # Check whether this is an interview booking conversation
         booking_response = booking_reply(
             request.question,
             request.session_id,
@@ -202,6 +310,7 @@ def chat(
                 "user",
                 request.question
             )
+
             save_chat_message(
                 request.session_id,
                 "assistant",
@@ -214,16 +323,30 @@ def chat(
             }
 
         # Retrieve relevant document chunks
+       # Improve retrieval for follow-up questions
         retrieved_chunks = retrieve_relevant_chunks(
-            request.question,
-            top_k=3
-        )
+    request.question,
+    top_k=3
+)
+
 
         if not retrieved_chunks:
-            answer = "No relevant information was found in the uploaded documents."
+            answer = (
+                "No relevant information was found "
+                "in the uploaded documents."
+            )
 
-            save_chat_message(request.session_id, "user", request.question)
-            save_chat_message(request.session_id, "assistant", answer)
+            save_chat_message(
+                request.session_id,
+                "user",
+                request.question
+            )
+
+            save_chat_message(
+                request.session_id,
+                "assistant",
+                answer
+            )
 
             return {
                 "session_id": request.session_id,
@@ -232,30 +355,36 @@ def chat(
                 "sources": []
             }
 
+        # Prepare retrieved document context
         context = "\n\n".join(
             item["text"] for item in retrieved_chunks
         )
 
-        # Include previous messages to support multi-turn questions
+        # Include previous messages for multi-turn conversation
         history_context = "\n".join(
             f"{item['role']}: {item['content']}"
             for item in previous_history[-6:]
         )
 
         if history_context:
-            context += "\n\nPrevious conversation:\n" + history_context
+            context += (
+                "\n\nPrevious conversation:\n"
+                + history_context
+            )
 
+        # Generate answer using Gemini
         answer = generate_answer(
             question=request.question,
             context=context
         )
 
-        # Save current conversation in Redis
+        # Save conversation in Redis
         save_chat_message(
             request.session_id,
             "user",
             request.question
         )
+
         save_chat_message(
             request.session_id,
             "assistant",
@@ -277,6 +406,7 @@ def chat(
 
     except Exception as error:
         db.rollback()
+
         raise HTTPException(
             status_code=500,
             detail=str(error)
