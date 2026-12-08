@@ -1,0 +1,26 @@
+
+# Environment variables and secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded documents
+uploads/*
+
+# Qdrant local storage
+qdrant_data/
+
+# IDE
+.vscode/
+
+# Cache
+.pytest_cache/

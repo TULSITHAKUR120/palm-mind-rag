@@ -1,0 +1,13 @@
+
+fastapi
+uvicorn
+python-multipart
+qdrant-client
+sentence-transformers
+redis
+python-dotenv
+PyMuPDF
+sqlalchemy
+pydantic
+google-genai
+email-validator
